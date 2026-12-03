@@ -1802,11 +1802,6 @@ if ($waccmx) {
     $cfg_cppdefs .= ' -DWACCMX_PHYS';
 }
 
-# Extended Non-LTE CO2 cooling
-if ($ext_co2_cool) {
-    $cfg_cppdefs .= ' -DEXT_CO2_COOL';
-}
-
 # TUV-X
 if ($tuvx) {
     $cfg_cppdefs .= ' -DTUVX';
@@ -2110,9 +2105,7 @@ sub write_filepath
 	print $fh "$camsrcdir/src/physics/ali_arms/subs\n";
 	print $fh "$camsrcdir/src/physics/ali_arms/include\n";
     }
-    if ($ext_co2_cool) {
-        print $fh "$camsrcdir/src/physics/ext_co2_cooling/source/modules\n";
-    }
+    print $fh "$camsrcdir/src/atmos_phys/schemes/nonlte_heating/ext_co2_cooling/source/modules\n";
 
     print $fh "$camsrcdir/src/ionosphere\n";
 
@@ -2177,7 +2170,6 @@ sub write_filepath
     # in the list of filepaths.
     print $fh "$camsrcdir/src/physics/cam\n";
     print $fh "$camsrcdir/src/atmos_phys/to_be_ccppized\n";
-    print $fh "$camsrcdir/src/atmos_phys/to_be_ccppized/radiation_utils\n";
     print $fh "$camsrcdir/src/atmos_phys/phys_utils\n";
 
     # Add the CCPP'ized subdirectories
@@ -2200,6 +2192,7 @@ sub write_filepath
     print $fh "$camsrcdir/src/atmos_phys/schemes/beljaars_drag\n";
     print $fh "$camsrcdir/src/atmos_phys/schemes/microp_aero/core\n";
     print $fh "$camsrcdir/src/atmos_phys/schemes/cloud_water\n";
+    print $fh "$camsrcdir/src/atmos_phys/schemes/nonlte_heating\n";
 
     # Dynamics package and test utilities
     print $fh "$camsrcdir/src/dynamics/$dyn\n";

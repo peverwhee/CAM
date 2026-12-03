@@ -28,8 +28,8 @@
 
 [submodule "atmos_phys"]
 	path = src/atmos_phys
-        url = https://github.com/ESCOMP/atmospheric_physics
-        fxtag = atmos_phys0_34_004
+        url = https://github.com/peverwhee/atmospheric_physics
+	fxtag = bfde183262726a570e9f3639b7713aa1706d54b2
         fxrequired = AlwaysRequired
         fxDONOTUSEurl = https://github.com/ESCOMP/atmospheric_physics
 
@@ -98,14 +98,6 @@
         fxsparse = ../.cosp_sparse_checkout
         fxtag = v2.2.1
         fxDONOTUSEurl = https://github.com/CFMIP/COSPv2.0
-
-[submodule "ext_co2_cooling"]
-	path = src/physics/ext_co2_cooling
-	url = https://github.com/fedef17/CO2_cool_fort.git
-	fxrequired = AlwaysRequired
-	fxsparse = ../.ext_co2_cooling_sparse_checkout
-	fxtag = v1.1
-	fxDONOTUSEurl = https://github.com/fedef17/CO2_cool_fort.git
 
 [submodule "rtm"]
 path = components/rtm

@@ -18,7 +18,7 @@ module radheat
 
   use shr_kind_mod,    only: r8 => shr_kind_r8
   use spmd_utils,      only: masterproc
-  use ppgrid,          only: pcols, pver
+  use ppgrid,          only: pcols, pver, pverp
   use physics_types,   only: physics_state, physics_ptend, physics_ptend_init
   use physconst,       only: cpair,mwco2
   use air_composition, only: cpairv
@@ -56,6 +56,10 @@ module radheat
   real(r8) :: max_pressure_lw=50._r8
 
   integer :: ntop_qrs_cam             ! top level for pure cam solar heating
+
+  ! Development switch for the CCPP conversion of nlte_fomichev: write the
+  ! nlte_fomichev_calc arguments to the CAM snapshot tapes. Remove before the PR.
+  logical, parameter :: capture_fomichev = .true.
 
 !===============================================================================
 contains
@@ -116,6 +120,10 @@ end subroutine radheat_readnl
 
 
     use nlte_fomichev,    only: nlte_fomichev_init
+    use nlte_common,      only: nlte_common_init
+    use ref_pres,         only: pref_edge
+    use physconst,        only: boltz, avogad, r_universal, rearth
+    use cam_abortutils,   only: endrun
     use phys_control,     only: phys_getopts
     use cam_history,      only: addfld
 
@@ -135,6 +143,8 @@ end subroutine radheat_readnl
     logical :: history_scwaccm_forcing
     logical :: history_waccm
     logical :: nlte_limit_co2
+    character(len=512) :: errmsg
+    integer :: errflg
 
 !-----------------------------------------------------------------------
 
@@ -189,7 +199,14 @@ end subroutine radheat_readnl
     n2_mw  = 28._r8
     nlte_limit_co2 = .true.
 ! Initialize Fomichev parameterization
-    call nlte_fomichev_init (co2_mw, n2_mw, o1_mw, o2_mw, o3_mw, no_mw, nlte_limit_co2)
+    call nlte_common_init(avogad, r_universal, co2_mw, o1_mw, o2_mw, o3_mw, n2_mw, no_mw, errmsg, errflg)
+    call nlte_fomichev_init (pver, pverp, pref_mid, pref_edge, nlte_limit_co2, &
+                             boltz, rearth, masterproc, iulog, errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('radheat_init: '//trim(errmsg))
+    end if
+
+    if (capture_fomichev) call fomichev_capture_init()
 
 
     ! determine upppermost level that is purely solar heating (no MLT chem heating)
@@ -235,7 +252,8 @@ end subroutine radheat_readnl
     use metdata, only: met_rlx, met_srf_feedback
 #endif
     use cam_history,           only: outfld
-    use nlte_fomichev,         only: nlte_fomichev_calc
+    use nlte_fomichev,         only: nlte_fomichev_run
+    use chem_surfvals,         only: chem_surfvals_get
 
     use physics_buffer,        only : physics_buffer_desc
     use constituents,          only: cnst_get_ind
@@ -326,9 +344,30 @@ end subroutine radheat_readnl
    xco2mmr(:pcols,:pver) = gas_mmr(:pcols,:pver)
    nullify(gas_mmr)
 
-   call nlte_fomichev_calc (lchnk,ncol,state%pmid,state%pint,state%t, &
-        xo2mmr,xommr,xo3mmr,xn2mmr,xco2mmr,qrlfomichev,co2cool,o3cool,c2scool)
+   if (capture_fomichev) then
+      call outfld('fomichev_o2_mmr',  xo2mmr,  pcols, lchnk)
+      call outfld('fomichev_o_mmr',   xommr,   pcols, lchnk)
+      call outfld('fomichev_o3_mmr',  xo3mmr,  pcols, lchnk)
+      call outfld('fomichev_n2_mmr',  xn2mmr,  pcols, lchnk)
+      call outfld('fomichev_co2_mmr', xco2mmr, pcols, lchnk)
+      call fomichev_capture_co2_vmr(ncol, lchnk)
+   end if
+
+   call nlte_fomichev_run (ncol, pver, pverp, state%pmid(:ncol,:), state%pint(:ncol,:), state%t(:ncol,:), &
+        xo2mmr(:ncol,:), xommr(:ncol,:), xo3mmr(:ncol,:), xn2mmr(:ncol,:), xco2mmr(:ncol,:), &
+        chem_surfvals_get('CO2VMR'), qrlfomichev(:ncol,:), co2cool(:ncol,:), o3cool(:ncol,:), &
+        c2scool(:ncol,:), errmsg, errflg)
+   if (errflg /= 0) then
+      call endrun('radheat_tend: '//trim(errmsg))
+   end if
    qrl_mlt = qrlfomichev
+
+   if (capture_fomichev) then
+      call outfld('fomichev_qrl',     qrlfomichev, pcols, lchnk)
+      call outfld('fomichev_co2cool', co2cool,     pcols, lchnk)
+      call outfld('fomichev_o3cool',  o3cool,      pcols, lchnk)
+      call outfld('fomichev_c2scool', c2scool,     pcols, lchnk)
+   end if
 
    !  Merge cam long wave heating for lower atmosphere with M/LT (nlte) heating
    call merge_qrx (ncol, qrl, qrl_mlt, qrl_mrg)
@@ -477,5 +516,51 @@ end subroutine radheat_readnl
     end if
 
   end function qrs_mlt_profile_a
+
+  !================================================================================================
+
+  subroutine fomichev_capture_init()
+    ! Register the nlte_fomichev_calc capture fields on both snapshot tapes
+    ! (development only, see capture_fomichev)
+    use cam_history,  only: addfld, add_default, horiz_only
+    use phys_control, only: phys_getopts
+
+    integer :: before_num, after_num, i
+    character(len=16), parameter :: lev_fields(9) = (/ &
+         'fomichev_o2_mmr ', 'fomichev_o_mmr  ', 'fomichev_o3_mmr ', 'fomichev_n2_mmr ', &
+         'fomichev_co2_mmr', 'fomichev_qrl    ', 'fomichev_co2cool', 'fomichev_o3cool ', &
+         'fomichev_c2scool' /)
+    character(len=10), parameter :: lev_units(9) = (/ &
+         'kg kg-1   ', 'kg kg-1   ', 'kg kg-1   ', 'kg kg-1   ', 'kg kg-1   ', &
+         'J kg-1 s-1', 'J kg-1 s-1', 'J kg-1 s-1', 'J kg-1 s-1' /)
+
+    call phys_getopts(cam_snapshot_before_num_out=before_num, cam_snapshot_after_num_out=after_num)
+
+    do i = 1, size(lev_fields)
+       call addfld(trim(lev_fields(i)), (/ 'lev' /), 'I', trim(lev_units(i)), trim(lev_fields(i)))
+       if (before_num > 0) call add_default(trim(lev_fields(i)), before_num, ' ')
+       if (after_num > 0)  call add_default(trim(lev_fields(i)), after_num, ' ')
+    end do
+    call addfld('fomichev_co2_vmr', horiz_only, 'I', 'mol mol-1', 'fomichev_co2_vmr')
+    if (before_num > 0) call add_default('fomichev_co2_vmr', before_num, ' ')
+    if (after_num > 0)  call add_default('fomichev_co2_vmr', after_num, ' ')
+
+  end subroutine fomichev_capture_init
+
+  !================================================================================================
+
+  subroutine fomichev_capture_co2_vmr(ncol, lchnk)
+    ! Write the surface CO2 volume mixing ratio that nlte_fomichev_calc reads
+    ! through chem_surfvals (development only, see capture_fomichev)
+    use cam_history,   only: outfld
+    use chem_surfvals, only: chem_surfvals_get
+
+    integer, intent(in) :: ncol, lchnk
+    real(r8) :: co2_vmr(pcols)
+
+    co2_vmr(:) = chem_surfvals_get('CO2VMR')
+    call outfld('fomichev_co2_vmr', co2_vmr, pcols, lchnk)
+
+  end subroutine fomichev_capture_co2_vmr
 
 end module radheat

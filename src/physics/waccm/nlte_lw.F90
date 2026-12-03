@@ -5,13 +5,16 @@ module nlte_lw
 !
   use shr_kind_mod,       only: r8 => shr_kind_r8
   use spmd_utils,         only: masterproc
-  use ppgrid,             only: pcols, pver
-  use pmgrid,             only: plev
+  use ppgrid,             only: pcols, pver, pverp
   use rad_constituents,   only: rad_cnst_get_gas, rad_cnst_get_info
 
-  use nlte_fomichev,      only: nlte_fomichev_init, nlte_fomichev_calc, nocooling, o3pcooling
+  use nlte_fomichev,      only: nlte_fomichev_init, nlte_fomichev_run
+  use nlte_common,        only: nlte_common_init
+  use nocooling,          only: nocooling_run
+  use o3pcooling,         only: o3pcooling_run, o3pcooling_init
   use nlte_aliarms,       only: nlte_aliarms_init, nlte_aliarms_calc
-  use nlte_extco2,        only: nlte_extco2_init, nlte_extco2_hrate
+  use nlte_extco2_cam,    only: nlte_extco2_cam_init, nlte_extco2_cam_hrate
+  use calculate_nlte_heating, only: calculate_nlte_heating_run
 
   use waccm_forcing,      only: waccm_forcing_init, waccm_forcing_adv,  get_cnst
   use cam_logfile,        only: iulog
@@ -79,11 +82,13 @@ contains
 !------------------------------------------------------------------------
     use constituents, only: cnst_mw, cnst_get_ind
     use physconst,    only: mwco2
+    use physconst,    only: boltz, avogad, r_universal, rearth
+    use ref_pres,     only: pref_edge
     use cam_history,  only: add_default, addfld
     use mo_waccm_hrates,  only: has_hrates
     use phys_control, only: phys_getopts
 
-    real(r8),         intent(in) :: pref_mid(plev)
+    real(r8),         intent(in) :: pref_mid(pver)
     real(r8),         intent(in) :: max_pressure_lw
     logical,          intent(in) :: nlte_use_mo_in
     logical,          intent(in) :: nlte_limit_co2
@@ -104,6 +109,8 @@ contains
     integer  :: k                          ! index
     logical  :: rad_use_data_o3
     logical  :: history_waccm
+    character(len=512) :: errmsg
+    integer  :: errflg
 !----------------------------------------------------------------------------------------
 
     call phys_getopts(history_waccm_out=history_waccm)
@@ -136,7 +143,7 @@ contains
 
        nbot_mlt = 0
        ntop_cam = 0
-       do k = 1, plev
+       do k = 1, pver
           psh(k) = log(1e5_r8/pref_mid(k))
           if (psh(k) >= pshmx) nbot_mlt = k
           if (psh(k) >= pshmn) ntop_cam = k+1
@@ -184,13 +191,25 @@ contains
     use_waccm_forcing = use_data_o3 .or. (.not.nlte_use_mo) .or. (.not. has_hrates)
 
 ! Initialize Fomichev parameterization
-    call nlte_fomichev_init (co2_mw, n2_mw, o1_mw, o2_mw, o3_mw, no_mw, nlte_limit_co2)
+    call nlte_common_init(avogad, r_universal, co2_mw, o1_mw, o2_mw, o3_mw, n2_mw, no_mw, errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('nlte_init: '//trim(errmsg))
+    end if
+    call nlte_fomichev_init (pver, pverp, pref_mid, pref_edge, nlte_limit_co2, &
+                             boltz, rearth, masterproc, iulog, errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('nlte_init: '//trim(errmsg))
+    end if
+    call o3pcooling_init(pver, pref_mid, errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('nlte_init: '//trim(errmsg))
+    end if
 
 ! Initialize ALI-ARMS parameterization
     if (nlte_use_aliarms) then
        call nlte_aliarms_init (max_pressure_lw,co2_mw,n2_mw,o1_mw,o2_mw)
     else if (nlte_use_extco2) then
-       call nlte_extco2_init(co2_mw,n2_mw,o1_mw,o2_mw)
+       call nlte_extco2_cam_init(co2_mw,n2_mw,o1_mw,o2_mw)
     end if
 
 ! Initialize waccm forcing data
@@ -259,6 +278,7 @@ contains
 ! Driver for nlte calculations
 !-------------------------------------------------------------------------
     use physconst,       only: mwdry
+    use chem_surfvals,   only: chem_surfvals_get
     use air_composition, only: cpairv
     use physics_types, only: physics_state
     use physics_buffer, only : physics_buffer_desc
@@ -301,6 +321,8 @@ contains
 
     integer :: k
     integer :: nstep
+    character(len=512) :: errmsg
+    integer :: errflg
     real(r8) :: co2cooling(pcols,pver)
 
 !------------------------------------------------------------------------
@@ -341,10 +363,31 @@ contains
 ! do non-LTE cooling rate calculations
 
     call t_startf('nlte_fomichev_calc')
-    call nlte_fomichev_calc (lchnk,ncol,state%pmid,state%pint,state%t, &
-         xo2mmr,xommr,xo3mmr,xn2mmr,xco2mmr,qrlfomichev,co2cool,o3cool,c2scool)
+    call nlte_fomichev_run (ncol, pver, pverp, state%pmid(:ncol,:), state%pint(:ncol,:), state%t(:ncol,:), &
+         xo2mmr(:ncol,:), xommr(:ncol,:), xo3mmr(:ncol,:), xn2mmr(:ncol,:), xco2mmr(:ncol,:), &
+         chem_surfvals_get('CO2VMR'), qrlfomichev(:ncol,:), co2cool(:ncol,:), o3cool(:ncol,:), &
+         c2scool(:ncol,:), errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('nlte_tend: '//trim(errmsg))
+    end if
     call t_stopf('nlte_fomichev_calc')
 
+    ! do NO cooling
+    nocool = 0._r8
+    call nocooling_run(ncol, pver, state%t(:ncol,:), state%pmid(:ncol,:), xnommr(:ncol,:), xommr(:ncol,:), &
+            xo2mmr(:ncol,:), xo3mmr(:ncol,:), xn2mmr(:ncol,:), nocool(:ncol,:), errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('nlte_tend: '//trim(errmsg))
+    end if
+
+    ! do O3P cooling
+    o3pcool = 0._r8
+    call o3pcooling_run(ncol, pver, state%t(:ncol,:), xommr(:ncol,:), o3pcool(:ncol,:), errmsg, errflg)
+    if (errflg /= 0) then
+       call endrun('nlte_tend: '//trim(errmsg))
+    end if
+
+    co2cooling = 0._r8
 
  !  Call the optional ALI-ARMS.  Note that this does not replace the fomichev
  !  call as the other individual cooling rates from fomichev still need to be calculated
@@ -361,34 +404,24 @@ contains
        end if
 
        ! Apply the ALI-ARMS heating rate to the qrlf summation
-       qrlf(:ncol,:) = o3cool(:ncol,:) + qrlaliarms(:ncol,:) * cpairv(:ncol,:,lchnk)
+       qrlf(:ncol,:) = o3cool(:ncol,:) + qrlaliarms(:ncol,:) * cpairv(:ncol,:,lchnk) + nocool(:ncol,:) + o3pcool(:ncol,:)
 
        call t_stopf('nlte_aliarms_calc')
 
     else if (nlte_use_extco2) then
 
-       call t_startf('nlte_extco2_hrate')
+       call t_startf('nlte_extco2_cam_hrate')
 
-       call nlte_extco2_hrate(lchnk, ncol, state%t, state%pmid, xco2mmr, xn2mmr, xommr, xo2mmr, co2cooling)
+       call nlte_extco2_cam_hrate(lchnk, ncol, state%t, state%pmid, xco2mmr, xn2mmr, xommr, xo2mmr, nlte_use_extco2, co2cooling)
 
-       qrlf(:ncol,:) = o3cool(:ncol,:) + co2cooling(:ncol,:) * cpairv(:ncol,:,lchnk)
+       call t_stopf('nlte_extco2_cam_hrate')
 
-       call t_stopf('nlte_extco2_hrate')
-
-    else
-       qrlf(:ncol,:) = qrlfomichev(:ncol,:)
     end if
 
-
-! do NO cooling
-    call nocooling (ncol, state%t, state%pmid, xnommr,xommr,xo2mmr,xo3mmr,xn2mmr,nocool)
-
-! do O3P cooling
-    call o3pcooling (ncol, state%t, xommr, o3pcool)
-
-    do k = 1,pver
-       qrlf(:ncol,k) = qrlf(:ncol,k) + nocool(:ncol,k) + o3pcool(:ncol,k)
-    end do
+    if (.not. nlte_use_aliarms) then
+       call calculate_nlte_heating_run(qrlfomichev(:ncol,:), o3cool(:ncol,:), nocool(:ncol,:), o3pcool(:ncol,:), &
+               co2cooling(:ncol,:), cpairv(:ncol,:,lchnk), nlte_use_extco2, qrlf(:ncol,:), errmsg, errflg)
+    end if
 
     qout(:ncol,:) = nocool(:ncol,:)/cpairv(:ncol,:,lchnk)
     call outfld ('QNO'    , qout, pcols, lchnk)
